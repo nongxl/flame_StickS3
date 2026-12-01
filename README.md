@@ -2,7 +2,7 @@
 
 基于 **M5Stack StickS3**（ESP32-S3）的掌上沉浸式电子火焰模拟器。无任何文字与 UI 遮挡，结合重力感应、环境声音与场景音效，在掌心还原五种截然不同的火焰体验。
 
-![五种火焰模式展示](doc/images/showcase.jpg)
+![五种火焰模式展示](images/showcase.jpg)
 
 ---
 
@@ -62,4 +62,4 @@ pio run -t upload
 
 | 支付宝 | 微信支付 |
 | :---: | :---: |
-| <img src="doc/images/alipay.jpg" width="200" alt="支付宝收款码" /> | <img src="doc/images/wechat.png" width="200" alt="微信收款码" /> |
+| <img src="images/alipay.jpg" width="200" alt="支付宝收款码" /> | <img src="images/wechat.png" width="200" alt="微信收款码" /> |
