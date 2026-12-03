@@ -155,6 +155,7 @@ private:
     void updateSmokeWisps(uint32_t dtMs);
 
     void computeBurnFrontPos(float& outX, float& outY) const;
+    float sampleBendOffsetX(float u) const;
     void sampleZoneState(float u,
                          float& outPreheat,
                          float& outChar,
@@ -208,10 +209,13 @@ private:
     float    matchVisAlpha_;
     float    matchShiftY_;
 
-    // 火柴几何
+    // 火柴几何与逐根随机热卷曲参数
     float    topX_, topY_;
     float    botX_, botY_;
     float    stickHalfW_;
+    float    bendDirSign_;     // 每根随机向左(-1)或向右(+1)卷曲
+    float    bendStrength_;    // 每根随机卷曲幅度倍率 [0.55..1.35]
+    float    bendScurveBias_;  // 每根轻微次级扭曲偏置 [-0.22..+0.22]
 
     // 固定容量数组（零每帧堆分配）
     MatchZone  zones_[kShaftZones];

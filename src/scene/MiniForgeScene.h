@@ -3,23 +3,12 @@
 #include <stdint.h>
 #include "BaseScene.h"
 #include "FireplaceHeatSources.h"
+#include "ForgeFuelModel.h"
+#include "MetalThermalModel.h"
+#include "WorkpieceDeformationModel.h"
 #include "../flame/FlameConfig.h"
 
 namespace scene {
-
-/**
- * @brief 微型锻造炉单块炭块实体（固定容量数组）
- */
-struct ForgeCoal {
-    float    x, y;
-    float    rx, ry;
-    float    angle;
-    float    baseTemp;     // 固有热区基础温度（中央高、边缘低）
-    float    temperature;  // 实时温度 [0..1]
-    float    glowLevel;    // 实时发光强度 [0..1]
-    float    charProgress; // 表面黑化程度 [0..1]
-    uint32_t seed;
-};
 
 /**
  * @brief 锻造工件独立热态分段
@@ -84,8 +73,14 @@ struct ForgeSpark {
     uint32_t lifeMs;
     uint32_t maxLifeMs;
     uint8_t  size;          // 1 或 2 像素核心
-    float    brightness;    // 初始亮度 [0.6..1.0]
+    uint8_t  shapeKind;     // 0=紧凑颗粒, 1=运动方向拉长颗粒, 2=轻微不规则颗粒
+    float    brightness;    // 初始亮度 [0.55..1.0]
+    float    radiusPx;      // 颗粒基础半径 [1.0..2.2]
+    float    aspectRatio;   // 拉长比例 [1.15..1.95]
+    float    hueShift;      // 个体色彩偏移 [-0.12..+0.12]
+    float    coolRateMul;   // 个体冷却速率倍率 [0.82..1.18]
     uint32_t variationSeed;
+    bool     highEnergyCore;// 仅少数高能颗粒拥有黄白高温核心
     bool     hasTrail;      // 高速火花带短暂拖尾
     bool     active;
 };
@@ -102,7 +97,7 @@ struct ForgeSpark {
  */
 class MiniForgeScene : public BaseScene {
 public:
-    static constexpr size_t kCoalCount      = 18;
+    static constexpr size_t kCoalCount      = ForgeFuelModel::kCoalCount;
     static constexpr size_t kMaxForgeSparks = 32;
 
     MiniForgeScene();
@@ -118,13 +113,11 @@ public:
     void onBtnBHold(SceneContext& ctx) override;
 
 private:
-    void initCoals();
     void initWorkpiece();
     void initHammer();
     void resetSparks();
 
-    void updateCoals(float dtSec, uint32_t dtMs, float& outCenterHeat);
-    void updateWorkpiece(float dtSec, float centerCoalHeat);
+    void updateWorkpiece(float dtSec, const ForgeHeatOutput& heatOut, float breathHeatFactor);
     void updateHammer(uint32_t dtMs);
     void triggerHammerImpact(SceneContext& ctx);
     void spawnImpactSparks(float contactX, float contactY);
@@ -141,7 +134,7 @@ private:
 
     static uint16_t metalTempColor(float temp);
     static uint16_t coalGlowColor(float glow);
-    static uint16_t sparkLifeColor(float lifeRatio, float brightness);
+    static uint16_t sparkLifeColor(float lifeRatio, float brightness, float hueShift, bool highEnergy);
     static WorkpieceThermalState classifyThermalState(float temp);
 
     uint32_t nextRand();
@@ -149,9 +142,11 @@ private:
 
     flame::FlameConfig    baseFlameCfg_;
     FireplaceHeatSources  heatSources_;
-    ForgeCoal             coals_[kCoalCount];
-    ForgeWorkpiece        workpiece_;
-    ForgeHammerController hammer_;
+    ForgeFuelModel        fuelModel_;
+    ForgeWorkpiece            workpiece_;
+    MetalThermalModel         thermalModel_;
+    WorkpieceDeformationModel deformModel_;
+    ForgeHammerController     hammer_;
     ForgeSpark            sparks_[kMaxForgeSparks];
 
     float                 bedGlowLevel_;   // 炭床平均亮度（驱动铁砧/锤头底部暖反光）
@@ -160,7 +155,6 @@ private:
     float                 anvilRecoilY_;   // 铁砧极轻微受击下沉偏移（<= 1.2px）
     float                 impactLightBoost_; // 局部短时照明增幅 [0..0.35]
 
-    int32_t               glowPhaseQ8_;
     uint32_t              rngState_;
     bool                  initialized_;
 

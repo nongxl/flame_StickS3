@@ -97,14 +97,12 @@ MiniForgeScene::MiniForgeScene()
       shakeAmpPx_(0.0f),
       anvilRecoilY_(0.0f),
       impactLightBoost_(0.0f),
-      glowPhaseQ8_(0),
       rngState_(0xF026E6B5u),
       initialized_(false),
       gravX_(0.0f),
       gravY_(1.0f),
       buoyX_(0.0f),
       buoyY_(-1.0f) {
-    memset(coals_, 0, sizeof(coals_));
     memset(&workpiece_, 0, sizeof(workpiece_));
     memset(&hammer_, 0, sizeof(hammer_));
     memset(sparks_, 0, sizeof(sparks_));
@@ -131,29 +129,10 @@ float MiniForgeScene::randFloat(float lo, float hi) {
     return lo + (hi - lo) * t;
 }
 
-void MiniForgeScene::initCoals() {
-    // 底部开放式锻造炉膛内的 18 块不规则炭块（紧凑压低在 y=120..131）
-    for (size_t i = 0; i < kCoalCount; ++i) {
-        ForgeCoal& c = coals_[i];
-        const float u = static_cast<float>(i) / static_cast<float>(kCoalCount - 1u);
-        const float arch = 1.0f - 4.0f * (u - 0.5f) * (u - 0.5f);
-        const bool upperRow = (i % 3u == 1u);
-
-        c.x            = 30.0f + u * 180.0f + randFloat(-4.0f, 4.0f);
-        c.y            = (upperRow ? 122.0f : 128.0f) - arch * 3.5f + randFloat(-2.0f, 2.0f);
-        c.rx           = randFloat(7.0f, 11.5f);
-        c.ry           = randFloat(3.8f, 5.8f);
-        c.angle        = randFloat(-0.4f, 0.4f);
-        c.baseTemp     = clampf(0.36f + arch * 0.48f + randFloat(-0.08f, 0.08f), 0.22f, 0.90f);
-        c.temperature  = c.baseTemp;
-        c.glowLevel    = clampf((c.temperature - 0.14f) / 0.82f, 0.0f, 1.0f);
-        c.charProgress = randFloat(0.68f, 0.96f);
-        c.seed         = nextRand();
-    }
-}
-
 void MiniForgeScene::initWorkpiece() {
-    workpiece_.coreTemp       = 0.48f;
+    thermalModel_.reset();
+    deformModel_.reset();
+    workpiece_.coreTemp       = thermalModel_.coreTemperature();
     workpiece_.localHeatBoost = 0.0f;
     workpiece_.impactFlash    = 0.0f;
     workpiece_.indentDepth    = 0.0f;
@@ -201,7 +180,7 @@ void MiniForgeScene::enter(SceneContext& ctx) {
 
     if (!initialized_) {
         heatSources_.loadDefaultLayout();
-        initCoals();
+        fuelModel_.reset();
         initWorkpiece();
         initHammer();
         resetSparks();
@@ -240,54 +219,24 @@ void MiniForgeScene::onBtnAClick(SceneContext& ctx) {
 
 void MiniForgeScene::onBtnBHold(SceneContext& ctx) {
     (void)ctx;
-    // 长按 BtnB：换上一块全新粗糙铁坯，重新开始锻打演化
+    // 长按 BtnB：重置锻造工件并重填新炭，便于观察完整生命周期
+    fuelModel_.reset();
     initWorkpiece();
     workpiece_.impactFlash = 0.25f;
 }
 
-void MiniForgeScene::updateCoals(float dtSec, uint32_t dtMs, float& outCenterHeat) {
-    glowPhaseQ8_ += static_cast<int32_t>((46u * dtMs) / 1000u);
-    if (glowPhaseQ8_ >= (1 << 20)) glowPhaseQ8_ -= (1 << 20);
+void MiniForgeScene::updateWorkpiece(float dtSec, const ForgeHeatOutput& heatOut, float breathHeatFactor) {
+    // 严格遵守 Phase 6D 数据流：ForgeFuelModel -> ForgeHeatOutput -> MetalThermalModel
+    // 火焰热输入与余烬热输入共同耦合，炉火衰弱后金属依靠大热惯性缓慢冷却
+    const float flameMod = (heatOut.flameScale > 0.05f) ? clampf(0.86f + (breathHeatFactor - 0.85f) * 0.40f, 0.72f, 1.12f) : 1.0f;
+    const float effectiveInput = clampf(heatOut.flameHeat * flameMod + heatOut.emberHeat, 0.0f, 1.0f);
+    thermalModel_.update(dtSec, effectiveInput, buoyX_);
 
-    float centerSum = 0.0f;
-    uint8_t centerCnt = 0u;
-    float allGlowSum = 0.0f;
-
-    for (size_t i = 0; i < kCoalCount; ++i) {
-        ForgeCoal& c = coals_[i];
-        const int32_t n = flame::VelocityField::sampleSmoothNoise2D(
-            glowPhaseQ8_ + static_cast<int32_t>(i * 37u),
-            static_cast<int32_t>(c.seed & 0xFFu),
-            1709u + i * 23u
-        );
-        const float wave = (static_cast<float>(n) / 256.0f) * 0.13f;
-        const float targetT = clampf(c.baseTemp + wave, 0.16f, 0.94f);
-        const float tau = (targetT > c.temperature) ? 0.80f : 1.75f;
-        c.temperature += (targetT - c.temperature) * (dtSec / (tau + dtSec));
-        c.glowLevel    = clampf((c.temperature - 0.14f) / 0.82f, 0.0f, 1.0f);
-
-        allGlowSum += c.glowLevel;
-        if (c.x >= 76.0f && c.x <= 168.0f) {
-            centerSum += c.temperature;
-            ++centerCnt;
-        }
-    }
-
-    bedGlowLevel_ = allGlowSum / static_cast<float>(kCoalCount);
-    outCenterHeat = (centerCnt > 0u) ? (centerSum / static_cast<float>(centerCnt)) : 0.62f;
-}
-
-void MiniForgeScene::updateWorkpiece(float dtSec, float centerCoalHeat) {
-    const float targetBase = clampf(0.18f + centerCoalHeat * 0.86f, 0.35f, 0.84f);
-    const float tau = (targetBase > workpiece_.coreTemp) ? 5.2f : 9.5f;
-    workpiece_.coreTemp += (targetBase - workpiece_.coreTemp) * (dtSec / (tau + dtSec));
-
-    workpiece_.impactFlash    = clampf(workpiece_.impactFlash - dtSec * 6.0f, 0.0f, 1.0f);
-    workpiece_.localHeatBoost = clampf(workpiece_.localHeatBoost - dtSec * 0.09f, 0.0f, 0.35f);
+    workpiece_.coreTemp       = thermalModel_.coreTemperature();
+    workpiece_.impactFlash    = thermalModel_.impactFlashLevel();
+    workpiece_.localHeatBoost = 0.0f;
     workpiece_.indentDepth    = clampf(workpiece_.indentDepth - dtSec * 0.22f, 0.0f, 1.8f);
-
-    const float effectiveTemp = clampf(workpiece_.coreTemp + workpiece_.localHeatBoost, 0.0f, 1.0f);
-    workpiece_.thermalState = classifyThermalState(effectiveTemp);
+    workpiece_.thermalState   = classifyThermalState(workpiece_.coreTemp);
 }
 
 void MiniForgeScene::updateHammer(uint32_t dtMs) {
@@ -321,34 +270,44 @@ void MiniForgeScene::updateHammer(uint32_t dtMs) {
             if (hammer_.stateElapsedMs >= kWindupMs) {
                 hammer_.state          = HammerState::DOWNSTROKE;
                 hammer_.stateElapsedMs = 0u;
-                workpiece_.strikeOffsetX = randFloat(-2.5f, 2.5f);
+                // 在当前工件有效支撑宽度内选择自然的左/中/右随机落点，产生不同的局部形变
+                const float halfSpan = (deformModel_.rightX() - deformModel_.leftX()) * 0.5f;
+                const float maxOff   = clampf(halfSpan - 8.0f, 3.0f, 18.0f);
+                workpiece_.strikeOffsetX = (deformModel_.centerX() - kWorkpieceCenterX) + randFloat(-maxOff, maxOff);
             }
             break;
         }
 
         case HammerState::DOWNSTROKE: {
             const float t = clampf(static_cast<float>(hammer_.stateElapsedMs) / static_cast<float>(kDownstrokeMs), 0.0f, 1.0f);
-            // 非线性角加速甩落：t^2.8，沿 ~102px 半圆弧爆发砸下，极具速度与重量冲击感
+            // 非线性角加速甩落：t^2.8，并依据工件当前局部厚度动态贴合真实顶面（绝不砸空或穿透）
             const float p = powf(t, 2.8f);
             hammer_.downstrokeProgress = t;
-            hammer_.angleRad = lerpf(kWindupAngleRad, kImpactAngleRad, p);
+            const float hitX = kWorkpieceCenterX + workpiece_.strikeOffsetX;
+            const float targetTopY = deformModel_.sampleTopYAtX(hitX);
+            const float targetAngle = -asinf(clampf((targetTopY - kHammerPivotY) / kHammerArmLen, -0.35f, 0.35f));
+
+            hammer_.angleRad = lerpf(kWindupAngleRad, targetAngle, p);
             evalHammerArcPos(hammer_.angleRad, workpiece_.strikeOffsetX * p, hammer_.headX, hammer_.headY);
 
             if (hammer_.stateElapsedMs >= kDownstrokeMs) {
                 hammer_.state              = HammerState::IMPACT;
                 hammer_.stateElapsedMs     = 0u;
-                hammer_.angleRad           = kImpactAngleRad;
+                hammer_.angleRad           = targetAngle;
                 hammer_.downstrokeProgress = 0.0f;
-                evalHammerArcPos(kImpactAngleRad, workpiece_.strikeOffsetX, hammer_.headX, hammer_.headY);
+                evalHammerArcPos(targetAngle, workpiece_.strikeOffsetX, hammer_.headX, hammer_.headY);
                 hammer_.impactEventPending = true;
             }
             break;
         }
 
         case HammerState::IMPACT: {
-            // 撞击瞬间短暂停顿定格，强化金属碰撞厚重感
-            hammer_.angleRad = kImpactAngleRad;
-            evalHammerArcPos(kImpactAngleRad, workpiece_.strikeOffsetX, hammer_.headX, hammer_.headY);
+            // 撞击瞬间短暂停顿定格，紧密贴合工件当前顶面 + 轻微受击下沉
+            const float hitX = kWorkpieceCenterX + workpiece_.strikeOffsetX;
+            const float targetTopY = deformModel_.sampleTopYAtX(hitX);
+            const float targetAngle = -asinf(clampf((targetTopY - kHammerPivotY) / kHammerArmLen, -0.35f, 0.35f));
+            hammer_.angleRad = targetAngle;
+            evalHammerArcPos(targetAngle, workpiece_.strikeOffsetX, hammer_.headX, hammer_.headY);
             hammer_.headY += anvilRecoilY_ * 0.75f;
 
             if (hammer_.stateElapsedMs >= kImpactFreezeMs) {
@@ -362,7 +321,10 @@ void MiniForgeScene::updateHammer(uint32_t dtMs) {
             const float t = clampf(static_cast<float>(hammer_.stateElapsedMs) / static_cast<float>(kReboundMs), 0.0f, 1.0f);
             // 沿同一圆弧快速小幅弹起（高度远小于蓄力下落弧度）
             const float p = 1.0f - powf(1.0f - t, 2.3f);
-            hammer_.angleRad = lerpf(kImpactAngleRad, kReboundAngleRad, p);
+            const float hitX = kWorkpieceCenterX + workpiece_.strikeOffsetX;
+            const float targetTopY = deformModel_.sampleTopYAtX(hitX);
+            const float startAngle = -asinf(clampf((targetTopY - kHammerPivotY) / kHammerArmLen, -0.35f, 0.35f));
+            hammer_.angleRad = lerpf(startAngle, kReboundAngleRad, p);
             evalHammerArcPos(hammer_.angleRad, workpiece_.strikeOffsetX * (1.0f - p), hammer_.headX, hammer_.headY);
 
             if (hammer_.stateElapsedMs >= kReboundMs) {
@@ -394,9 +356,9 @@ void MiniForgeScene::updateHammer(uint32_t dtMs) {
 
 void MiniForgeScene::triggerHammerImpact(SceneContext& ctx) {
     const float contactX = kWorkpieceCenterX + workpiece_.strikeOffsetX;
-    const float contactY = kWorkpieceTopY + 1.0f;
+    const float contactY = deformModel_.sampleTopYAtX(contactX) + 0.5f;
 
-    // 1. 仅在撞击瞬间于接触点集中迸发锻造火星
+    // 1. 仅在撞击瞬间于实际工件接触点集中迸发锻造火星
     spawnImpactSparks(contactX, contactY);
 
     // 2. 播放清脆金属打铁泛音音效
@@ -404,16 +366,19 @@ void MiniForgeScene::triggerHammerImpact(SceneContext& ctx) {
         ctx.sfx->play(audio::SoundEffect::ANVIL_CLANG, 0.96f);
     }
 
-    // 3. 工件局部提亮、轻微升温、克制微凹与长期锻打轮廓演化（约 18 锤成型刀坯）
-    workpiece_.impactFlash    = 1.0f;
-    workpiece_.localHeatBoost = clampf(workpiece_.localHeatBoost + 0.14f, 0.0f, 0.28f);
-    workpiece_.indentDepth    = clampf(workpiece_.indentDepth + 0.70f, 0.0f, 1.8f);
-    if (workpiece_.strikeCount < 60000u) {
-        ++workpiece_.strikeCount;
-    }
-    workpiece_.forgeProgress  = clampf(workpiece_.forgeProgress + 0.055f, 0.0f, 1.0f);
+    // 3. 读取 MetalThermalModel 当前撞击点真实温度 -> 触发独立 ImpactFlash 与永久塑性形变
+    const float hitU = deformModel_.worldXToU(contactX);
+    const float localTemp = thermalModel_.sampleTemperature(hitU, 0.5f);
+    thermalModel_.triggerImpactFlash(hitU, 1.0f);
+    deformModel_.applyImpact(contactX, localTemp, 0.92f);
 
-    // 4. 克制但有力的微震与铁砧沉重回弹（振幅 <= 1.75px，时长 ~95ms）
+    // 4. 短暂弹性压缩反馈（仅视觉回弹，不恢复永久形变）与累计状态同步
+    workpiece_.impactFlash    = 1.0f;
+    workpiece_.indentDepth    = clampf(workpiece_.indentDepth + 0.65f, 0.0f, 1.6f);
+    workpiece_.strikeCount    = deformModel_.totalHammerHits();
+    workpiece_.forgeProgress  = deformModel_.deformation();
+
+    // 5. 克制但有力的微震与铁砧沉重回弹（振幅 <= 1.75px，时长 ~95ms）
     shakeTimerSec_    = 0.095f;
     shakeAmpPx_       = 1.75f;
     anvilRecoilY_     = 1.50f;
@@ -488,11 +453,28 @@ void MiniForgeScene::spawnImpactSparks(float contactX, float contactY) {
         s.vy            = vy * heatFactor;
         s.lifeMs        = 0u;
         s.maxLifeMs     = maxLife;
-        s.size          = ((nextRand() % 100u) < 30u) ? 2u : 1u;
-        s.brightness    = clampf(randFloat(0.68f, 1.0f) * heatFactor, 0.60f, 1.0f);
         s.variationSeed = nextRand();
         s.hasTrail      = trail;
-        s.active        = true;
+
+        // Phase 6F-A：在生成时确定个体视觉形态与冷却差异（绝不每帧随机抖动）
+        const uint32_t shapeRoll = s.variationSeed % 100u;
+        const float speedSq = s.vx * s.vx + s.vy * s.vy;
+        if (speedSq > 9500.0f && shapeRoll < 58u) {
+            s.shapeKind = 1u; // 高速粒子多呈沿运动方向略微拉长的熔融颗粒
+        } else if (shapeRoll < 84u) {
+            s.shapeKind = 0u; // 紧凑近圆/椭圆熔融颗粒
+        } else {
+            s.shapeKind = 2u; // 少量轻微不规则熔融颗粒
+        }
+
+        s.size           = ((s.variationSeed >> 8) % 100u < 34u) ? 2u : 1u;
+        s.radiusPx       = (s.size >= 2u) ? randFloat(1.45f, 2.15f) : randFloat(1.0f, 1.45f);
+        s.aspectRatio    = randFloat(1.18f, 1.92f);
+        s.hueShift       = randFloat(-0.12f, 0.12f);
+        s.coolRateMul    = randFloat(0.84f, 1.18f);
+        s.highEnergyCore = ((s.variationSeed >> 16) % 100u < 22u) && (workpiece_.coreTemp > 0.35f);
+        s.brightness     = clampf(randFloat(0.62f, 1.0f) * heatFactor, 0.54f, 1.0f);
+        s.active         = true;
     }
 }
 
@@ -556,28 +538,11 @@ void MiniForgeScene::update(SceneContext& ctx, uint32_t dtMs) {
         buoyY_ = -0.85f;
     }
 
-    // 2. 更新底部炭床与工件热态
-    float centerCoalHeat = 0.62f;
-    updateCoals(dtSec, dtMs, centerCoalHeat);
-    updateWorkpiece(dtSec, centerCoalHeat);
+    // 2. 推进独立 ForgeFuelModel（炭块独立温度/炭化/余烬/灰烬演化）并获取 ForgeHeatOutput
+    fuelModel_.update(dtSec, dtMs, buoyX_);
+    const ForgeHeatOutput& heatOut = fuelModel_.heatOutput();
+    bedGlowLevel_ = fuelModel_.emberIntensity();
 
-    // 3. 更新铁锤半圆弧状态机并消费单次撞击事件
-    updateHammer(dtMs);
-    if (hammer_.impactEventPending) {
-        triggerHammerImpact(ctx);
-    }
-
-    // 4. 更新微震、铁砧回弹与撞击局部增光衰减
-    if (shakeTimerSec_ > 0.0f) {
-        shakeTimerSec_ = clampf(shakeTimerSec_ - dtSec, 0.0f, 0.2f);
-    }
-    anvilRecoilY_     = clampf(anvilRecoilY_ - dtSec * 15.0f, 0.0f, 1.8f);
-    impactLightBoost_ = clampf(impactLightBoost_ - dtSec * 2.4f, 0.0f, 0.35f);
-
-    // 5. 更新锻造火星物理
-    updateSparks(dtMs, dtSec, ctx.screenWidth, ctx.screenHeight);
-
-    // 6. 更新底部贴炭低矮炉火（复用 FlameEngine）
     const float soundAct = (ctx.sound != nullptr) ? ctx.sound->activity() : 0.0f;
     atmosphere::FireBreathParams bp{};
     if (ctx.breathing != nullptr) {
@@ -587,35 +552,63 @@ void MiniForgeScene::update(SceneContext& ctx, uint32_t dtMs) {
         bp.flameEnergy = bp.brightnessFactor = bp.heightFactor = bp.heatFactor = bp.glowFactor = 1.0f;
     }
 
-    heatSources_.setGlobalScale(58u, 72u);
+    // 3. 推进独立 MetalThermalModel（受 ForgeHeatOutput 耦合）
+    updateWorkpiece(dtSec, heatOut, bp.heatFactor);
+
+    // 4. 更新铁锤半圆弧状态机并消费单次撞击事件
+    updateHammer(dtMs);
+    if (hammer_.impactEventPending) {
+        triggerHammerImpact(ctx);
+    }
+
+    // 5. 更新微震、铁砧回弹与撞击局部增光衰减
+    if (shakeTimerSec_ > 0.0f) {
+        shakeTimerSec_ = clampf(shakeTimerSec_ - dtSec, 0.0f, 0.2f);
+    }
+    anvilRecoilY_     = clampf(anvilRecoilY_ - dtSec * 15.0f, 0.0f, 1.8f);
+    impactLightBoost_ = clampf(impactLightBoost_ - dtSec * 2.4f, 0.0f, 0.35f);
+
+    // 6. 更新锻造火星物理
+    updateSparks(dtMs, dtSec, ctx.screenWidth, ctx.screenHeight);
+
+    // 7. 复用 FlameEngine：由 ForgeFuelModel 的 flameScale 连续调制炉火高度与热源强度
+    const float fScale = clampf(heatOut.flameScale, 0.0f, 1.0f);
+    const uint8_t intenPct = static_cast<uint8_t>(clampf(fScale * 66.0f, 0.0f, 80.0f));
+    const uint8_t pulsePct = static_cast<uint8_t>(clampf(36.0f + fScale * 44.0f, 25.0f, 90.0f));
+    heatSources_.setGlobalScale(intenPct, pulsePct);
     heatSources_.update(dtMs, FLAME_SIM_W_L, FLAME_SIM_H_L);
 
     if (ctx.engine != nullptr) {
         flame::FlameConfig cfg = baseFlameCfg_;
         cfg.velocity.buoyancyDirXQ8 = static_cast<int16_t>(buoyX_ * 220.0f);
         cfg.velocity.buoyancyDirYQ8 = static_cast<int16_t>(buoyY_ * 256.0f);
+        cfg.velocity.upwardSpeed    = static_cast<int16_t>(static_cast<float>(baseFlameCfg_.velocity.upwardSpeed) * clampf(0.45f + fScale * 0.60f, 0.35f, 1.10f));
+        cfg.field.coolingLinear     = static_cast<uint16_t>(baseFlameCfg_.field.coolingLinear + static_cast<uint16_t>((1.0f - fScale) * 520.0f));
         ctx.engine->setConfig(cfg);
 
-        for (size_t i = 0; i < 3u && i < heatSources_.count(); ++i) {
-            flame::HeatSource hs = heatSources_.runtime(i).currentSource;
-            ctx.engine->injectHeat(hs);
+        if (fScale > 0.05f) {
+            for (size_t i = 0; i < 3u && i < heatSources_.count(); ++i) {
+                flame::HeatSource hs = heatSources_.runtime(i).currentSource;
+                ctx.engine->injectHeat(hs);
+            }
         }
         ctx.engine->step(dtMs);
     }
 
-    // 7. 复用 FireLightingSystem
+    // 8. 复用 FireLightingSystem：由 ForgeHeatOutput::ambientGlow 平滑驱动，绝不突然熄灯
     if (ctx.lighting != nullptr) {
         ctx.lighting->setBuoyancyTilt(buoyX_ * 0.7f, buoyY_);
         ctx.lighting->setDynamicOffsetPx(buoyX_ * 14.0f, (buoyY_ + 1.0f) * 8.0f);
-        const float glowScale = clampf(0.58f + bedGlowLevel_ * 0.16f + impactLightBoost_ * 0.75f, 0.45f, 1.05f);
+        const float glowScale = clampf(heatOut.ambientGlow * 0.78f + impactLightBoost_ * 0.75f, 0.04f, 1.05f);
         ctx.lighting->setExternalScaleQ8(static_cast<uint16_t>(glowScale * 256.0f));
-        const uint8_t hQ8 = static_cast<uint8_t>(clampf((0.54f + bedGlowLevel_ * 0.18f + impactLightBoost_ * 0.35f) * 255.0f, 40.0f, 225.0f));
+        const uint8_t hQ8 = static_cast<uint8_t>(clampf((heatOut.ambientGlow * 0.72f + impactLightBoost_ * 0.35f) * 255.0f, 12.0f, 225.0f));
         ctx.lighting->update(dtMs, bp, hQ8, hQ8, hQ8, hQ8);
     }
 
-    // 8. 锻炉炭火低沉燃烧声（无木柴爆裂声；打铁时自动让路给清脆“叮叮”声）
-    if (ctx.sfx != nullptr) {
-        ctx.sfx->play(audio::SoundEffect::FORGE_AMBIENT, 0.65f);
+    // 9. 锻炉炭火低沉燃烧声（仅活跃/余烬明显时播放，Exhausted 后自然沉静）
+    if (ctx.sfx != nullptr && (fScale > 0.08f || bedGlowLevel_ > 0.22f)) {
+        const float ambVol = clampf(0.28f + fScale * 0.42f, 0.22f, 0.70f);
+        ctx.sfx->play(audio::SoundEffect::FORGE_AMBIENT, ambVol);
     }
 }
 
@@ -636,55 +629,73 @@ uint16_t MiniForgeScene::coalGlowColor(float glow) {
 }
 
 uint16_t MiniForgeScene::metalTempColor(float temp) {
+    // Phase 6C 6段黑体金属色阶：深灰暗铁 -> 暗红 -> 深红/红褐 -> 红橙 -> 明亮橙 -> 橙黄/局部黄白
     const float t = clampf(temp, 0.0f, 1.0f);
-    if (t < 0.25f) {
-        const float k = t / 0.25f;
-        return rgb565(static_cast<uint8_t>(42.0f + k * 34.0f),
-                      static_cast<uint8_t>(45.0f - k * 14.0f),
-                      static_cast<uint8_t>(50.0f - k * 24.0f));
-    } else if (t < 0.56f) {
-        const float k = (t - 0.25f) / 0.31f;
-        return rgb565(static_cast<uint8_t>(76.0f + k * 144.0f),
-                      static_cast<uint8_t>(31.0f + k * 26.0f),
-                      static_cast<uint8_t>(26.0f - k * 18.0f));
+    if (t < 0.10f) {
+        const float k = t / 0.10f;
+        return rgb565(static_cast<uint8_t>(44.0f + k * 14.0f),
+                      static_cast<uint8_t>(46.0f - k * 6.0f),
+                      static_cast<uint8_t>(52.0f - k * 14.0f));
+    } else if (t < 0.25f) {
+        const float k = (t - 0.10f) / 0.15f;
+        return rgb565(static_cast<uint8_t>(58.0f + k * 46.0f),
+                      static_cast<uint8_t>(40.0f - k * 16.0f),
+                      static_cast<uint8_t>(38.0f - k * 20.0f));
+    } else if (t < 0.45f) {
+        const float k = (t - 0.25f) / 0.20f;
+        return rgb565(static_cast<uint8_t>(104.0f + k * 76.0f),
+                      static_cast<uint8_t>(24.0f + k * 18.0f),
+                      static_cast<uint8_t>(18.0f - k * 10.0f));
+    } else if (t < 0.65f) {
+        const float k = (t - 0.45f) / 0.20f;
+        return rgb565(static_cast<uint8_t>(180.0f + k * 58.0f),
+                      static_cast<uint8_t>(42.0f + k * 46.0f),
+                      static_cast<uint8_t>(8.0f + k * 4.0f));
     } else if (t < 0.85f) {
-        const float k = (t - 0.56f) / 0.29f;
-        return rgb565(static_cast<uint8_t>(220.0f + k * 35.0f),
-                      static_cast<uint8_t>(57.0f + k * 102.0f),
-                      static_cast<uint8_t>(8.0f + k * 24.0f));
+        const float k = (t - 0.65f) / 0.20f;
+        return rgb565(static_cast<uint8_t>(238.0f + k * 17.0f),
+                      static_cast<uint8_t>(88.0f + k * 66.0f),
+                      static_cast<uint8_t>(12.0f + k * 20.0f));
     } else {
         const float k = (t - 0.85f) / 0.15f;
         return rgb565(255u,
-                      static_cast<uint8_t>(159.0f + k * 66.0f),
-                      static_cast<uint8_t>(32.0f + k * 68.0f));
+                      static_cast<uint8_t>(154.0f + k * 66.0f),
+                      static_cast<uint8_t>(32.0f + k * 74.0f));
     }
 }
 
-uint16_t MiniForgeScene::sparkLifeColor(float lifeRatio, float brightness) {
-    const float r = clampf(lifeRatio, 0.0f, 1.0f);
-    const float b = clampf(brightness, 0.45f, 1.0f);
+uint16_t MiniForgeScene::sparkLifeColor(float lifeRatio, float brightness, float hueShift, bool highEnergy) {
+    // Phase 6F-A 熔融金属冷却色阶：
+    // 仅少数高能颗粒初段带黄白/亮黄中心；绝大多数以金黄->橙黄->橙红为主，末段转暗红并迅速衰减
+    const float r = clampf(lifeRatio + hueShift * 0.65f, 0.0f, 1.0f);
+    const float b = clampf(brightness, 0.35f, 1.0f);
     float cr = 0.0f, cg = 0.0f, cb = 0.0f;
 
-    if (r > 0.82f) {
-        const float k = (r - 0.82f) / 0.18f;
+    if (highEnergy && r > 0.80f) {
+        // 少数高温颗粒：黄白 -> 亮黄
+        const float k = (r - 0.80f) / 0.20f;
         cr = 255.0f;
-        cg = lerpf(218.0f, 248.0f, k);
-        cb = lerpf(110.0f, 198.0f, k);
-    } else if (r > 0.56f) {
-        const float k = (r - 0.56f) / 0.26f;
+        cg = lerpf(212.0f, 246.0f, k);
+        cb = lerpf(86.0f, 182.0f, k);
+    } else if (r > 0.62f) {
+        // 高亮阶段：金黄 / 亮橙黄
+        const float k = (r - 0.62f) / 0.38f;
         cr = 255.0f;
-        cg = lerpf(154.0f, 218.0f, k);
-        cb = lerpf(28.0f, 110.0f, k);
-    } else if (r > 0.30f) {
-        const float k = (r - 0.30f) / 0.26f;
-        cr = lerpf(228.0f, 255.0f, k);
-        cg = lerpf(68.0f, 154.0f, k);
-        cb = lerpf(8.0f, 28.0f, k);
+        cg = lerpf(156.0f, 214.0f, k);
+        cb = lerpf(22.0f, 82.0f, k);
+    } else if (r > 0.32f) {
+        // 冷却阶段：橙色 -> 橙红
+        const float k = (r - 0.32f) / 0.30f;
+        cr = lerpf(226.0f, 255.0f, k);
+        cg = lerpf(64.0f, 156.0f, k);
+        cb = lerpf(6.0f, 22.0f, k);
     } else {
-        const float k = r / 0.30f;
-        cr = lerpf(42.0f, 228.0f, k);
-        cg = lerpf(10.0f, 68.0f, k);
-        cb = lerpf(4.0f, 8.0f, k);
+        // 消失前：暗红色快速衰减
+        const float k = r / 0.32f;
+        const float fade = k * k;
+        cr = lerpf(28.0f, 226.0f, k) * (0.35f + 0.65f * fade);
+        cg = lerpf(6.0f, 64.0f, k) * (0.30f + 0.70f * fade);
+        cb = lerpf(2.0f, 6.0f, k);
     }
 
     return rgb565(static_cast<uint8_t>(clampf(cr * b, 0.0f, 255.0f)),
@@ -714,27 +725,56 @@ void MiniForgeScene::drawForgeTrough(M5Canvas& canvas, float bedGlow) const {
 
 void MiniForgeScene::drawCoalBed(M5Canvas& canvas) const {
     for (size_t i = 0; i < kCoalCount; ++i) {
-        const ForgeCoal& c = coals_[i];
+        const ForgeCoalState& c = fuelModel_.coal(i);
         const int32_t cx = static_cast<int32_t>(c.x);
         const int32_t cy = static_cast<int32_t>(c.y);
         const int32_t rx = static_cast<int32_t>(c.rx);
         const int32_t ry = static_cast<int32_t>(c.ry);
 
-        const uint16_t glowCol = coalGlowColor(c.glowLevel);
-        const uint8_t darkBase = static_cast<uint8_t>(14.0f + (1.0f - c.charProgress) * 18.0f);
+        // 1. 炭块底部与缝隙余烬发光（由独立 emberLevel 驱动，Exhausted 时归零熄灭）
+        const uint16_t emberCol = coalGlowColor(c.emberLevel);
+        const uint16_t crackCol = coalGlowColor(clampf(c.emberLevel * 1.18f, 0.0f, 1.0f));
+
+        // 2. 炭块表面颜色：原始深色炭 -> 局部分布红热 -> 灰烬质感（低亮度暗灰，绝不像发光岩石）
+        const float ash = clampf(c.ashProgress, 0.0f, 1.0f);
+        const float darkBase = 16.0f + (1.0f - c.charProgress) * 14.0f + ash * 30.0f;
+        const float heatTint = c.emberLevel * (1.0f - ash * 0.62f);
+
         const uint16_t crustCol = rgb565(
-            static_cast<uint8_t>(clampf(darkBase + c.glowLevel * 62.0f, 12.0f, 104.0f)),
-            static_cast<uint8_t>(clampf(darkBase * 0.65f + c.glowLevel * c.glowLevel * 20.0f, 8.0f, 40.0f)),
-            9u
+            static_cast<uint8_t>(clampf(darkBase + heatTint * 56.0f, 14.0f, 96.0f)),
+            static_cast<uint8_t>(clampf(darkBase * 0.85f + heatTint * heatTint * 18.0f, 12.0f, 60.0f)),
+            static_cast<uint8_t>(clampf(darkBase * 0.82f + ash * 6.0f, 10.0f, 58.0f))
+        );
+        const uint16_t darkShadowCol = rgb565(
+            static_cast<uint8_t>(clampf(darkBase * 0.65f, 10.0f, 42.0f)),
+            static_cast<uint8_t>(clampf(darkBase * 0.62f, 9.0f, 40.0f)),
+            static_cast<uint8_t>(clampf(darkBase * 0.66f, 10.0f, 42.0f))
         );
 
-        canvas.fillEllipse(cx, cy + 2, rx + 1, ry, glowCol);
+        // 下缘高温缝隙辉光（余烬期缩窄并减弱）
+        if (c.emberLevel > 0.05f) {
+            canvas.fillEllipse(cx, cy + 2, rx + 1, ry, emberCol);
+        }
+        // 上部不规则炭块主体与暗部棱角切片
         canvas.fillEllipse(cx, cy, rx, ry - 1, crustCol);
         const int32_t sx = ((c.seed & 1u) != 0u ? 1 : -1) * (rx / 2);
         canvas.fillTriangle(cx - rx, cy, cx + sx, cy - ry, cx + rx, cy, crustCol);
+        // 顶部暗部与灰烬斑块（固定种子，不逐帧闪烁）
+        canvas.drawLine(cx - rx + 2, cy - ry + 2, cx + sx, cy - ry + 1, darkShadowCol);
 
-        if (c.glowLevel > 0.28f) {
-            canvas.drawLine(cx - rx / 2, cy + 1, cx + rx / 3, cy - 1, glowCol);
+        // 3. 炭块内部不规则细小裂纹（随炭化形成，裂纹内部呈现红热/橙红余烬光）
+        if (c.charProgress > 0.35f) {
+            const int32_t cDir = ((c.seed & 2u) != 0u) ? 1 : -1;
+            const int32_t x0 = cx - rx / 2;
+            const int32_t y0 = cy + cDir;
+            const int32_t x1 = cx + ((c.seed & 4u) ? 1 : -1);
+            const int32_t y1 = cy - cDir;
+            const int32_t x2 = cx + rx / 3;
+            const int32_t y2 = cy + cDir;
+
+            const uint16_t lineCol = (c.emberLevel > 0.12f) ? crackCol : darkShadowCol;
+            canvas.drawLine(x0, y0, x1, y1, lineCol);
+            canvas.drawLine(x1, y1, x2, y2, lineCol);
         }
     }
 }
@@ -805,78 +845,59 @@ void MiniForgeScene::drawAnvil(M5Canvas& canvas, float bedGlow, int32_t shakeX, 
 void MiniForgeScene::drawWorkpiece(M5Canvas& canvas, int32_t shakeX, int32_t shakeY) const {
     const int32_t ox = shakeX;
     const int32_t oy = shakeY + static_cast<int32_t>(lroundf(anvilRecoilY_));
-    const float   p  = clampf(workpiece_.forgeProgress, 0.0f, 1.0f);
     const float   hitCenterX = kWorkpieceCenterX + workpiece_.strikeOffsetX;
 
-    // 连续锻打轮廓长期演化：从短厚粗糙铁坯 (100..144) 逐渐压薄延展为修长刀坯 (74..168)
-    const int32_t leftX  = static_cast<int32_t>(lroundf(lerpf(100.0f, 74.0f, p)));
-    const int32_t rightX = static_cast<int32_t>(lroundf(lerpf(144.0f, 168.0f, p)));
+    // 从 WorkpieceDeformationModel 读取缓存轮廓边界（几何计算与渲染分离）
+    const int32_t leftX  = static_cast<int32_t>(lroundf(deformModel_.leftX()));
+    const int32_t rightX = static_cast<int32_t>(lroundf(deformModel_.rightX()));
     const int32_t span   = (rightX > leftX) ? (rightX - leftX) : 1;
 
     for (int32_t x = leftX; x <= rightX; ++x) {
-        const float u = static_cast<float>(x - leftX) / static_cast<float>(span); // 0=左端刀尖, 1=右端刀茎
-        const float centerDist = fabsf(u - 0.5f) * 2.0f;
+        const float u = static_cast<float>(x - leftX) / static_cast<float>(span); // 0=左端, 1=右端
 
-        // 局部热梯度：中央炽热，两端略暗（细长刀尖与刀茎略微偏暗更显真实热分布）
-        const float gradProfile = clampf(1.0f - centerDist * centerDist * (0.36f + p * 0.14f), 0.45f, 1.0f);
+        // 1. 从独立 MetalThermalModel 连续采样空间温度分布（自然梯度 + 中心亮/边缘暗）
+        const float baseT   = thermalModel_.sampleTemperature(u, 0.45f);
+        const float topT    = thermalModel_.sampleTemperature(u, 0.15f);
+        const float botT    = thermalModel_.sampleTemperature(u, 0.85f);
+
+        // 2. 独立短时撞击亮度反馈：高温时更明亮，低温时克制不出现不合理的黄白闪光
+        const float flashW     = thermalModel_.sampleImpactFlashAt(u);
+        const float flashBoost = flashW * (0.12f + baseT * 0.24f);
+
+        // 3. 空间形变厚度 + 永久锤痕凹陷与明暗（高温融合、冷却后阴影更明显）+ 短暂弹性压缩
+        const float localThickPx = deformModel_.sampleLocalThicknessAtU(u);
+        float markIndent = 0.0f, markShade = 0.0f;
+        deformModel_.sampleHammerMarkEffectAtU(u, markIndent, markShade);
+
         const float dHit = fabsf(static_cast<float>(x) - hitCenterX) / 13.0f;
         const float hitWeight = (dHit < 1.0f) ? (1.0f - dHit * dHit) : 0.0f;
+        const float elasticDrop = workpiece_.indentDepth * hitWeight * 0.75f;
 
-        const float localT = clampf(
-            workpiece_.coreTemp * gradProfile +
-            workpiece_.localHeatBoost * (0.45f + 0.55f * hitWeight) +
-            workpiece_.impactFlash * hitWeight * 0.28f,
-            0.0f, 1.0f
-        );
+        // 低温冷却时锤痕明暗对比更明显，高温红热时略微柔化
+        const float coolContrast = clampf(1.25f - baseT * 0.65f, 0.55f, 1.20f);
+        const float shadeDelta   = markShade * coolContrast;
 
-        // 1. 粗糙毛坯轮廓（厚约 7.5px，略带原始锻坯起伏）
-        const float roughBump = sinf(u * 15.0f) * 0.45f * (1.0f - p);
-        const float rawTop = kAnvilFaceY - 7.5f + roughBump;
-        const float rawBot = kAnvilFaceY;
+        const float localMainT = clampf(baseT + flashBoost + shadeDelta, 0.0f, 1.0f);
+        const float localTopT  = clampf(topT  + flashBoost * 1.1f + shadeDelta * 1.15f + 0.08f, 0.0f, 1.0f);
+        const float localBotT  = clampf(botT  + flashBoost * 0.6f - 0.06f, 0.0f, 1.0f);
 
-        // 2. 成型刀坯轮廓：左端锋利刀尖 (u<0.22) + 中段平直刀脊与刃口 + 右端细长刀茎 (u>0.76)
-        float bladeTop = kAnvilFaceY - 5.2f;
-        float bladeBot = kAnvilFaceY;
-        float bevelBright = 0.0f;
-
-        if (u < 0.22f) {
-            // 刀尖：下刃线向上斜收成锋利尖端
-            const float kt = 1.0f - u / 0.22f;
-            bladeTop = kAnvilFaceY - 5.2f + kt * 0.6f;
-            bladeBot = kAnvilFaceY - kt * kt * 3.8f;
-            bevelBright = 0.14f;
-        } else if (u < 0.76f) {
-            // 刀身主刃段：平直刀脊 + 下缘斜刃面反光
-            bladeTop = kAnvilFaceY - 5.2f;
-            bladeBot = kAnvilFaceY;
-            bevelBright = 0.12f;
-        } else {
-            // 刀茎 (Tang)：收窄的细长柄芯
-            const float st = clampf((u - 0.76f) / 0.08f, 0.0f, 1.0f);
-            bladeTop = kAnvilFaceY - lerpf(5.0f, 3.6f, st);
-            bladeBot = kAnvilFaceY - lerpf(0.0f, 1.2f, st);
-        }
-
-        // 沿锻打进度 p 平滑插值轮廓，再叠加边缘倒角与锤击微凹
-        float colTopF = lerpf(rawTop, bladeTop, p);
-        float colBotF = lerpf(rawBot, bladeBot, p);
-
+        // 轮廓：两端自然微倒角收圆 + 局部压薄 + 永久锤痕微凹 + 短暂弹性压缩
+        float edgeBevel = 0.0f;
         if (x == leftX || x == rightX) {
-            colTopF += 1.5f;
+            edgeBevel = 1.6f;
         } else if (x == leftX + 1 || x == rightX - 1) {
-            colTopF += 0.6f;
-        } else {
-            colTopF += workpiece_.indentDepth * hitWeight * 0.85f;
+            edgeBevel = 0.7f;
         }
 
-        const int32_t yTop = static_cast<int32_t>(lroundf(colTopF)) + oy;
-        const int32_t yBot = static_cast<int32_t>(lroundf(colBotF)) + oy;
-        const int32_t h    = yBot - yTop;
+        const float colTopF = kAnvilFaceY - clampf(localThickPx - markIndent - elasticDrop - edgeBevel, 2.2f, 9.2f);
+        const int32_t yTop  = static_cast<int32_t>(lroundf(colTopF)) + oy;
+        const int32_t yBot  = static_cast<int32_t>(kAnvilFaceY) + oy;
+        const int32_t h     = yBot - yTop;
         if (h <= 1) continue;
 
-        const uint16_t colHi   = metalTempColor(clampf(localT + 0.14f, 0.0f, 1.0f));
-        const uint16_t colMain = metalTempColor(localT);
-        const uint16_t colBot  = metalTempColor(clampf(localT - 0.14f + bevelBright * p, 0.0f, 1.0f));
+        const uint16_t colHi   = metalTempColor(localTopT);
+        const uint16_t colMain = metalTempColor(localMainT);
+        const uint16_t colBot  = metalTempColor(localBotT);
 
         canvas.drawPixel(x + ox, yTop, colHi);
         if (h > 2) {
@@ -889,25 +910,46 @@ void MiniForgeScene::drawWorkpiece(M5Canvas& canvas, int32_t shakeX, int32_t sha
 void MiniForgeScene::drawImpactLocalGlow(M5Canvas& canvas, int32_t shakeX, int32_t shakeY) const {
     if (workpiece_.impactFlash <= 0.04f) return;
 
-    const int32_t cx = static_cast<int32_t>(lroundf(kWorkpieceCenterX + workpiece_.strikeOffsetX)) + shakeX;
-    const int32_t cy = static_cast<int32_t>(kWorkpieceTopY) + shakeY;
-    const float   f  = workpiece_.impactFlash;
+    const int32_t ox = shakeX;
+    const int32_t oy = shakeY + static_cast<int32_t>(lroundf(anvilRecoilY_));
+    const float hitX = kWorkpieceCenterX + workpiece_.strikeOffsetX;
+    const float f    = workpiece_.impactFlash;
+    const int32_t halfSpan = static_cast<int32_t>(7.0f + f * 6.0f);
+    const int32_t leftBound  = static_cast<int32_t>(lroundf(deformModel_.leftX()));
+    const int32_t rightBound = static_cast<int32_t>(lroundf(deformModel_.rightX()));
 
-    const int32_t rOuter = static_cast<int32_t>(9.0f + f * 10.0f);
-    const int32_t rInner = static_cast<int32_t>(3.0f + f * 4.5f);
-    const uint16_t colOuter = rgb565(
-        static_cast<uint8_t>(clampf(195.0f * f, 0.0f, 255.0f)),
-        static_cast<uint8_t>(clampf(96.0f * f, 0.0f, 255.0f)),
-        static_cast<uint8_t>(clampf(20.0f * f, 0.0f, 255.0f))
-    );
-    const uint16_t colInner = rgb565(
-        255u,
-        static_cast<uint8_t>(clampf(190.0f + 56.0f * f, 0.0f, 255.0f)),
-        static_cast<uint8_t>(clampf(98.0f + 88.0f * f, 0.0f, 255.0f))
-    );
+    // 紧贴锻面凹陷轮廓的接触扁平热光弧（不再使用浮在表面的圆形光斑）
+    const int32_t x0 = static_cast<int32_t>(lroundf(hitX)) - halfSpan;
+    const int32_t x1 = static_cast<int32_t>(lroundf(hitX)) + halfSpan;
+    for (int32_t x = x0; x <= x1; ++x) {
+        if (x < leftBound || x > rightBound) continue;
+        const float dist = fabsf(static_cast<float>(x) - hitX) / static_cast<float>(halfSpan > 0 ? halfSpan : 1);
+        if (dist >= 1.0f) continue;
 
-    canvas.drawEllipse(cx, cy, rOuter, rOuter / 2 + 1, colOuter);
-    canvas.fillEllipse(cx, cy, rInner, rInner / 2 + 1, colInner);
+        const float w = (1.0f - dist * dist) * f;
+        const float dHit = fabsf(static_cast<float>(x) - hitX) / 13.0f;
+        const float hitW = (dHit < 1.0f) ? (1.0f - dHit * dHit) : 0.0f;
+        const float elasticDrop = workpiece_.indentDepth * hitW * 0.75f;
+        const int32_t ySurf = static_cast<int32_t>(lroundf(deformModel_.sampleTopYAtX(static_cast<float>(x)) + elasticDrop)) + oy;
+
+        // 接触核心亮金白线 + 上下 1px 紧贴锻面的橙红热晕
+        const uint16_t colCore = rgb565(
+            255u,
+            static_cast<uint8_t>(clampf(120.0f + w * 130.0f, 0.0f, 255.0f)),
+            static_cast<uint8_t>(clampf(36.0f + w * 150.0f, 0.0f, 255.0f))
+        );
+        const uint16_t colRim = rgb565(
+            static_cast<uint8_t>(clampf(180.0f + w * 75.0f, 0.0f, 255.0f)),
+            static_cast<uint8_t>(clampf(62.0f + w * 76.0f, 0.0f, 255.0f)),
+            static_cast<uint8_t>(clampf(14.0f + w * 32.0f, 0.0f, 255.0f))
+        );
+
+        canvas.drawPixel(x + ox, ySurf, colCore);
+        if (w > 0.35f) {
+            canvas.drawPixel(x + ox, ySurf - 1, colRim);
+            canvas.drawPixel(x + ox, ySurf + 1, colRim);
+        }
+    }
 }
 
 void MiniForgeScene::drawHammer(M5Canvas& canvas, float bedGlow, int32_t shakeX, int32_t shakeY) const {
@@ -1005,29 +1047,63 @@ void MiniForgeScene::drawForgeSparks(M5Canvas& canvas) const {
         const ForgeSpark& s = sparks_[i];
         if (!s.active || s.maxLifeMs == 0u) continue;
 
-        const float lifeRatio = 1.0f - static_cast<float>(s.lifeMs) / static_cast<float>(s.maxLifeMs);
+        const float rawAge = static_cast<float>(s.lifeMs) / static_cast<float>(s.maxLifeMs);
+        const float lifeRatio = clampf(1.0f - rawAge * s.coolRateMul, 0.0f, 1.0f);
         if (lifeRatio <= 0.01f) continue;
 
         const int32_t x0 = static_cast<int32_t>(lroundf(s.x));
         const int32_t y0 = static_cast<int32_t>(lroundf(s.y));
-        const uint16_t headCol = sparkLifeColor(lifeRatio, s.brightness);
 
-        if (s.hasTrail && lifeRatio > 0.22f) {
+        // 两层亮度层次：稍暗外层熔融边缘 + 更亮高温核心
+        const uint16_t outerCol = sparkLifeColor(lifeRatio * 0.78f, s.brightness * 0.72f, s.hueShift, false);
+        const uint16_t coreCol  = sparkLifeColor(lifeRatio, s.brightness, s.hueShift, s.highEnergyCore);
+
+        // 高速粒子保留克制的短拖尾
+        if (s.hasTrail && lifeRatio > 0.25f) {
             const float dx = s.x - s.prevX;
             const float dy = s.y - s.prevY;
-            const float distSq = dx * dx + dy * dy;
-            if (distSq > 1.2f) {
-                const uint16_t tailCol = sparkLifeColor(lifeRatio * 0.65f, s.brightness * 0.72f);
-                const int32_t tx = static_cast<int32_t>(lroundf(s.prevX));
-                const int32_t ty = static_cast<int32_t>(lroundf(s.prevY));
-                canvas.drawLine(tx, ty, x0, y0, tailCol);
+            if (dx * dx + dy * dy > 1.6f) {
+                const uint16_t trailCol = sparkLifeColor(lifeRatio * 0.54f, s.brightness * 0.56f, s.hueShift, false);
+                canvas.drawLine(static_cast<int32_t>(lroundf(s.prevX)),
+                                static_cast<int32_t>(lroundf(s.prevY)),
+                                x0, y0, trailCol);
             }
         }
 
-        if (s.size >= 2u && lifeRatio > 0.35f) {
-            canvas.fillRect(x0, y0, 2, 2, headCol);
+        if (s.shapeKind == 1u && lifeRatio > 0.18f) {
+            // 形态 B：沿运动方向略微拉长的熔融颗粒（保留体积感，绝非细长光线）
+            const float vLen = sqrtf(s.vx * s.vx + s.vy * s.vy);
+            if (vLen > 8.0f) {
+                const float ux = s.vx / vLen;
+                const float uy = s.vy / vLen;
+                const float bodyLen = clampf(s.radiusPx * s.aspectRatio * (0.55f + 0.45f * lifeRatio), 1.2f, 3.2f);
+                const int32_t bx = static_cast<int32_t>(lroundf(s.x - ux * bodyLen));
+                const int32_t by = static_cast<int32_t>(lroundf(s.y - uy * bodyLen));
+                canvas.drawLine(bx, by, x0, y0, outerCol);
+                if (s.size >= 2u && lifeRatio > 0.45f) {
+                    canvas.drawPixel(x0, y0, coreCol);
+                    canvas.drawPixel(x0 + ((s.vx >= 0.0f) ? 0 : 1), y0 + 1, outerCol);
+                } else {
+                    canvas.drawPixel(x0, y0, coreCol);
+                }
+            } else {
+                canvas.drawPixel(x0, y0, coreCol);
+            }
+        } else if (s.shapeKind == 2u && s.size >= 2u && lifeRatio > 0.24f) {
+            // 形态 C：轻微不规则熔融颗粒（由固定种子决定微凸像素位置）
+            const int32_t ox = ((s.variationSeed & 1u) != 0u) ? 1 : -1;
+            const int32_t oy = ((s.variationSeed & 2u) != 0u) ? 1 : -1;
+            canvas.fillRect(x0, y0, 2, 2, outerCol);
+            canvas.drawPixel(x0 + ox, y0 + oy, outerCol);
+            canvas.drawPixel(x0, y0, coreCol);
         } else {
-            canvas.drawPixel(x0, y0, headCol);
+            // 形态 A：紧凑熔融颗粒（大颗粒两层绘制：暗橙外层 + 高温亮核；小颗粒锐利单像素）
+            if (s.size >= 2u && lifeRatio > 0.30f) {
+                canvas.fillCircle(x0, y0, 1, outerCol);
+                canvas.drawPixel(x0, y0, coreCol);
+            } else {
+                canvas.drawPixel(x0, y0, coreCol);
+            }
         }
     }
 }

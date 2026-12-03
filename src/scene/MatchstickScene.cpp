@@ -91,6 +91,9 @@ MatchstickScene::MatchstickScene()
       botX_(58.0f),
       botY_(239.0f),
       stickHalfW_(5.0f),
+      bendDirSign_(1.0f),
+      bendStrength_(1.0f),
+      bendScurveBias_(0.0f),
       nextIgnSmokeMs_(0u),
       nextEmberSparkMs_(1800u),
       nextSmokeSpawnMs_(160u),
@@ -183,11 +186,14 @@ void MatchstickScene::createFreshMatch(bool startIgnition, bool preserveSmoke) {
     nextEmberSparkMs_   = 1800u;
     nextSmokeSpawnMs_   = 160u;
 
-    topX_       = 72.0f + randFloat(-3.0f, 3.0f);
-    topY_       = 112.0f + randFloat(-3.0f, 3.0f);
-    botX_       = 57.0f + randFloat(-3.0f, 3.0f);
-    botY_       = 239.0f;
-    stickHalfW_ = 5.0f;
+    topX_           = 72.0f + randFloat(-3.0f, 3.0f);
+    topY_           = 112.0f + randFloat(-3.0f, 3.0f);
+    botX_           = 57.0f + randFloat(-3.0f, 3.0f);
+    botY_           = 239.0f;
+    stickHalfW_     = 5.0f;
+    bendDirSign_    = ((nextRand() & 1u) != 0u) ? 1.0f : -1.0f;
+    bendStrength_   = randFloat(0.55f, 1.35f);
+    bendScurveBias_ = randFloat(-0.22f, 0.22f);
 
     initShaftZones();
 
@@ -305,9 +311,32 @@ void MatchstickScene::updateReigniteTransition(SceneContext& ctx, uint32_t dtMs)
     }
 }
 
+float MatchstickScene::sampleBendOffsetX(float u) const {
+    // 沿木杆 [0=顶端, 1=底端] 计算不可逆热卷曲横向偏移：
+    // 仅已炭化区段随燃烧前沿向上平滑弯曲，未燃区保持笔直，每根弯曲方向与幅度独立随机
+    const float uc = clampf(u, 0.0f, 1.0f);
+    const float frontU = clampf(burnProgress_, 0.0f, 1.0f) * 0.76f;
+    if (uc >= frontU + 0.04f || frontU <= 0.01f) {
+        return 0.0f;
+    }
+
+    // 采样该处炭化程度（charProgress 不可逆，熄灭后依然保持卷曲残骸）
+    float zPre = 0.0f, zChar = 0.0f, zHeat = 0.0f, zEmb = 0.0f, bL = 0.0f, bR = 0.0f;
+    sampleZoneState(uc, zPre, zChar, zHeat, zEmb, bL, bR);
+    const float charFactor = clampf((zChar - 0.12f) / 0.75f, 0.0f, 1.0f);
+    if (charFactor <= 0.001f) {
+        return 0.0f;
+    }
+
+    const float span = clampf((frontU + 0.04f - uc) / 0.76f, 0.0f, 1.0f);
+    const float curve = powf(span, 1.55f) * 11.5f;
+    const float sWave = sinf(span * 4.2f) * bendScurveBias_ * 3.8f;
+    return bendDirSign_ * bendStrength_ * charFactor * (curve + sWave);
+}
+
 void MatchstickScene::computeBurnFrontPos(float& outX, float& outY) const {
     const float u = clampf(burnProgress_, 0.0f, 1.0f) * 0.76f;
-    outX = topX_ + (botX_ - topX_) * u;
+    outX = topX_ + (botX_ - topX_) * u + sampleBendOffsetX(u);
     outY = topY_ + (botY_ - topY_) * u;
 }
 
@@ -999,7 +1028,8 @@ void MatchstickScene::drawMatchstickBody(M5Canvas& canvas,
     for (int32_t py = yStart; py <= yEnd; ++py) {
         const float relY = static_cast<float>(py) - originY;
         const float uApprox = clampf(relY / (dy + 0.001f), 0.0f, 1.0f);
-        const float rowCenterX = topX_ + dx * uApprox;
+        const float bendX = sampleBendOffsetX(uApprox);
+        const float rowCenterX = topX_ + dx * uApprox + bendX;
 
         int32_t xStart = static_cast<int32_t>(floorf(rowCenterX - stickHalfW_ - 3.0f));
         int32_t xEnd   = static_cast<int32_t>(ceilf(rowCenterX + stickHalfW_ + 3.0f));
@@ -1016,7 +1046,7 @@ void MatchstickScene::drawMatchstickBody(M5Canvas& canvas,
                 continue;
             }
             const float u  = clampf(sAlong * invLen, 0.0f, 1.0f);
-            const float fw = relX * nx + relY * ny;
+            const float fw = (relX * nx + relY * ny) - sampleBendOffsetX(u);
 
             float basePreheat = 0.0f, baseChar = 0.0f, baseHeat = 0.0f, baseEmber = 0.0f;
             float biasL = 0.0f, biasR = 0.0f;
@@ -1312,8 +1342,9 @@ void MatchstickScene::drawMatchHead(M5Canvas& canvas,
     const float nx = -ty;
     const float ny =  tx;
 
-    // 药头锚定在木杆顶端沿杆向上偏移处（底部自然包裹木杆顶部，无位置偏移或断裂）
-    const float headCx = topX_ - tx * 4.6f;
+    // 药头锚定在木杆顶端（跟随顶端热卷曲偏移，始终严密包裹木杆顶部）
+    const float tipBendX = sampleBendOffsetX(0.0f);
+    const float headCx = topX_ + tipBendX - tx * 4.6f;
     const float headCy = topY_ - ty * 4.6f + yShiftPx;
 
     // 药头动态尺寸：引燃期轻微热胀，燃烧期炭化缩形
