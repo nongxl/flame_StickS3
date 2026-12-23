@@ -244,6 +244,7 @@ private:
     float      tiltWindX_;
     float      burnGravityMul_;
     uint32_t   blowOutAccumMs_;
+    uint32_t   strikeCooldownMs_;
 };
 
 } // namespace scene

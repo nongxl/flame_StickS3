@@ -252,7 +252,7 @@ void SoundEffectPlayer::play(SoundEffect sfx, float intensity) {
         if (crackleCooldownMs_ > 0u) return;
         // 环境燃烧/爆裂声绝不打断正在播放的交互音效
         if (speakerActive_ && !currentIsAmbient_) return;
-        crackleCooldownMs_ = (sfx == SoundEffect::FIRE_CRACKLE) ? 1600u : 950u;
+        crackleCooldownMs_ = (sfx == SoundEffect::FIRE_CRACKLE) ? 1600u : 2200u;
     } else {
         if (interactCooldownMs_ > 0u) return;
         interactCooldownMs_ = 80u;
@@ -280,7 +280,8 @@ void SoundEffectPlayer::play(SoundEffect sfx, float intensity) {
         speakerActive_    = true;
         currentIsAmbient_ = isAmbient;
         holdMs_           = static_cast<uint32_t>((sampleCount * 1000u) / kSampleRate) + 25u;
-        idleReleaseMs_    = 3500u; // 保持扬声器就绪 3.5 秒，避免连续敲击/燃烧时频繁启停 I2S 造成画面卡顿
+        // 环境音播放完毕立即释放扬声器，留出充足的麦克风监听窗口（避免 950ms < 3500ms 饿死麦克风）
+        idleReleaseMs_    = isAmbient ? 0u : 1200u;
     } else {
         M5.Speaker.end();
         speakerActive_ = false;

@@ -112,7 +112,8 @@ MatchstickScene::MatchstickScene()
       prevBuoyX_(0.0f),
       tiltWindX_(0.0f),
       burnGravityMul_(1.0f),
-      blowOutAccumMs_(0u) {
+      blowOutAccumMs_(0u),
+      strikeCooldownMs_(0u) {
     memset(zones_, 0, sizeof(zones_));
     memset(sparks_, 0, sizeof(sparks_));
     memset(smoke_, 0, sizeof(smoke_));
@@ -922,6 +923,31 @@ void MatchstickScene::update(SceneContext& ctx, uint32_t dtMs) {
     if (ctx.shakeTriggered) {
         extinguishByShake(ctx);
     }
+
+    // 倒置划火柴交互（仅靠 IMU）：未点燃状态下将火柴倒置一定角度并滑动，按滑动速度随机迸发火花或点燃
+    if (strikeCooldownMs_ > dtMs) {
+        strikeCooldownMs_ -= dtMs;
+    } else {
+        strikeCooldownMs_ = 0u;
+    }
+    if (state_ == MatchstickState::UNLIT && !reigniting_ && ctx.imuReady &&
+        gravY_ < -0.35f && ctx.linearAccelG > 0.38f && strikeCooldownMs_ == 0u) {
+        const float speedNorm = clampf((ctx.linearAccelG - 0.38f) / 0.85f, 0.0f, 1.0f);
+        const uint8_t sparkCount = static_cast<uint8_t>(1u + (nextRand() % 2u) + (speedNorm > 0.45f ? 1u : 0u));
+        for (uint8_t i = 0u; i < sparkCount; ++i) {
+            spawnMicroSpark(topX_ + randFloat(-1.5f, 1.5f), topY_ + randFloat(-1.5f, 1.5f), true);
+        }
+
+        // 滑动越快，擦燃概率越高：低速仅出火花，中高速随机点燃
+        const float igniteProb = (speedNorm < 0.25f) ? 0.0f : (0.15f + speedNorm * 0.80f);
+        if (randFloat(0.0f, 1.0f) < igniteProb) {
+            onBtnAClick(ctx);
+        } else if (ctx.sfx != nullptr && speedNorm > 0.15f) {
+            ctx.sfx->play(audio::SoundEffect::MATCH_STRIKE, 0.25f + speedNorm * 0.28f);
+        }
+        strikeCooldownMs_ = 220u + static_cast<uint32_t>((1.0f - speedNorm) * 140.0f);
+    }
+
     // 真实火柴燃烧规律：正立(gravY≈+1) 1.0x，横握(gravY≈0) ~1.45x，倒持(gravY≈-1) ~3.60x（火焰顺木杆上窜明显加快）
     if (gravY_ >= 0.70f) {
         burnGravityMul_ = 1.0f;
@@ -933,10 +959,10 @@ void MatchstickScene::update(SceneContext& ctx, uint32_t dtMs) {
 
     const float soundAct = (ctx.sound != nullptr) ? ctx.sound->activity() : 0.0f;
 
-    // 麦克风交互深化：持续大风吹气直接吹灭火柴（轻吹仅摇曳）
-    if ((state_ == MatchstickState::BURNING || state_ == MatchstickState::IGNITION) && soundAct > 0.60f) {
+    // 麦克风交互深化：持续吹气直接吹灭火柴（轻吹仅摇曳）
+    if ((state_ == MatchstickState::BURNING || state_ == MatchstickState::IGNITION) && soundAct > 0.38f) {
         blowOutAccumMs_ += dtMs;
-        if (blowOutAccumMs_ >= 360u) {
+        if (blowOutAccumMs_ >= 180u) {
             blowOutAccumMs_ = 0u;
             extinguishByShake(ctx);
         }

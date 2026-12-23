@@ -874,10 +874,10 @@ void CandleScene::update(SceneContext& ctx, uint32_t dtMs) {
     const float soundAct = (ctx.sound != nullptr) ? ctx.sound->activity() : 0.0f;
     const float swayNorm = (ctx.breathing != nullptr) ? ctx.breathing->params().tipSwayNorm : 0.0f;
 
-    // 麦克风交互深化：持续大风吹气可直接吹灭烛火（轻吹则仅摇曳）
-    if (candle_.state == CandleState::BURNING && soundAct > 0.62f) {
+    // 麦克风交互深化：持续吹气可直接吹灭烛火（轻吹则仅摇曳）
+    if (candle_.state == CandleState::BURNING && soundAct > 0.42f) {
         blowOutAccumMs_ += dtMs;
-        if (blowOutAccumMs_ >= 420u) {
+        if (blowOutAccumMs_ >= 220u) {
             blowOutAccumMs_ = 0u;
             candle_.state = CandleState::EXTINGUISHING;
             stateElapsedMs_ = 0u;

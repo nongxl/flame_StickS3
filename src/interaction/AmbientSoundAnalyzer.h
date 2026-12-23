@@ -23,8 +23,8 @@ struct SoundAnalyzerConfig {
         cfg.sampleRate          = 16000u;
         cfg.snrMinDb            = 3.5f;
         cfg.snrFullDb           = 20.0f;
-        cfg.activityAttackTauS  = 1.5f;
-        cfg.activityReleaseTauS = 1.8f;
+        cfg.activityAttackTauS  = 0.28f;
+        cfg.activityReleaseTauS = 0.85f;
         cfg.floorDownTauS       = 8.0f;
         cfg.floorUpQuietTauS    = 28.0f;
         cfg.floorFreezeSnrDb    = 5.5f;
